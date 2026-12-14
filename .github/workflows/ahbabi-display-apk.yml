@@ -1,0 +1,382 @@
+name: Build AHBABI Display APK (pilot)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Android APK - ${{ matrix.abi }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [armeabi-v7a, arm64-v8a]
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+          cache-disabled: true
+      - name: Prepare Android SDK
+        run: sdkmanager "platforms;android-36" "build-tools;35.0.0"
+      - name: Create isolated Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ahbabi-display"
+          cd "$RUNNER_TEMP/ahbabi-display"
+          mkdir -p 'app'
+          cat > 'app/build.gradle' <<'AHBABI_FILE_EOF'
+          plugins { id 'com.android.application' }
+          def displayAbi = providers.gradleProperty("displayAbi").getOrElse("armeabi-v7a")
+          if (!(displayAbi in ["armeabi-v7a", "arm64-v8a"])) {
+              throw new GradleException("Unsupported display ABI: " + displayAbi)
+          }
+          def geckoVersion = providers.gradleProperty("geckoVersion").getOrElse("latest.release")
+          android {
+              namespace 'ae.alfalah.ahbabi.display'
+              compileSdk 36
+              defaultConfig {
+                  applicationId 'ae.alfalah.ahbabi.display'
+                  minSdk 28
+                  targetSdk 35
+                  versionCode 1
+                  versionName '1.0-pilot'
+                  ndk { abiFilters displayAbi }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies {
+              implementation "org.mozilla.geckoview:geckoview-${displayAbi}:${geckoVersion}"
+          }
+          AHBABI_FILE_EOF
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'AHBABI_FILE_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@drawable/school_icon"
+                  android:allowBackup="false"
+                  android:usesCleartextTraffic="false"
+                  android:supportsRtl="true"
+                  android:theme="@style/AppTheme">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:screenOrientation="landscape"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          AHBABI_FILE_EOF
+          mkdir -p 'app/src/main/java/ae/alfalah/ahbabi/display'
+          cat > 'app/src/main/java/ae/alfalah/ahbabi/display/MainActivity.java' <<'AHBABI_FILE_EOF'
+          package ae.alfalah.ahbabi.display;
+          
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          
+          import org.mozilla.geckoview.AllowOrDeny;
+          import org.mozilla.geckoview.GeckoResult;
+          import org.mozilla.geckoview.GeckoRuntime;
+          import org.mozilla.geckoview.GeckoSession;
+          import org.mozilla.geckoview.GeckoView;
+          import org.mozilla.geckoview.WebRequestError;
+          
+          public final class MainActivity extends Activity {
+              private static final String HOME = "https://afa-alain-ahbabi.netlify.app/staff/";
+              private static final String HOST = "afa-alain-ahbabi.netlify.app";
+              private static GeckoRuntime runtime;
+              private GeckoSession session;
+              private GeckoView browser;
+              private TextView status;
+              private LinearLayout toolbar;
+              private Button fullscreen;
+              private boolean full = false;
+              private boolean ready = false;
+              private boolean active = true;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final Runnable timeout = () -> {
+                  if (!ready && active) {
+                      showControls();
+                      status.setText("استغرق التحميل وقتًا طويلًا. تحقق من الشبكة واضغط إعادة التحميل.");
+                  }
+              };
+          
+              @Override public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(Color.rgb(234,244,245));
+                  toolbar = new LinearLayout(this);
+                  toolbar.setGravity(Gravity.CENTER_VERTICAL);
+                  toolbar.setBackgroundColor(Color.rgb(9,90,128));
+                  toolbar.setPadding(dp(8), dp(4), dp(8), dp(4));
+                  status = new TextView(this);
+                  status.setText("أحبابي — جارٍ فتح شاشة المدرسة…");
+                  status.setTextColor(Color.WHITE);
+                  status.setTextSize(16);
+                  status.setGravity(Gravity.CENTER_VERTICAL | Gravity.RIGHT);
+                  toolbar.addView(status, new LinearLayout.LayoutParams(0, -2, 1f));
+                  Button reload = new Button(this);
+                  reload.setText("إعادة التحميل");
+                  toolbar.addView(reload);
+                  reload.setOnClickListener(v -> loadHome());
+                  fullscreen = new Button(this);
+                  fullscreen.setText("ملء الشاشة");
+                  toolbar.addView(fullscreen);
+                  fullscreen.setOnClickListener(v -> {
+                      if (full) showControls(); else hideControls();
+                  });
+                  root.addView(toolbar, new LinearLayout.LayoutParams(-1, -2));
+                  browser = new GeckoView(this);
+                  root.addView(browser, new LinearLayout.LayoutParams(-1, 0, 1f));
+                  setContentView(root);
+          
+                  try {
+                      session = new GeckoSession();
+                      session.setContentDelegate(new GeckoSession.ContentDelegate() {});
+                      session.setNavigationDelegate(new GeckoSession.NavigationDelegate() {
+                          @Override public GeckoResult<AllowOrDeny> onLoadRequest(
+                                  GeckoSession s, LoadRequest request) {
+                              if (allowed(request.uri)) return GeckoResult.allow();
+                              if ("about:blank".equals(request.uri)) return GeckoResult.allow();
+                              Toast.makeText(MainActivity.this,
+                                      "هذا التطبيق مخصص لنظام أحبابي.", Toast.LENGTH_SHORT).show();
+                              return GeckoResult.deny();
+                          }
+          
+                          @Override public GeckoResult<String> onLoadError(
+                                  GeckoSession s, String uri, WebRequestError error) {
+                              fail("تعذّر فتح أحبابي. تحقق من الإنترنت والتاريخ والوقت ثم أعد المحاولة.");
+                              // No certificate override and no HTTP fallback.
+                              return GeckoResult.fromValue(null);
+                          }
+                      });
+                      session.setProgressDelegate(new GeckoSession.ProgressDelegate() {
+                          @Override public void onPageStart(GeckoSession s, String url) {
+                              if (allowed(url)) startLoading();
+                          }
+                          @Override public void onPageStop(GeckoSession s, boolean success) {
+                              if (!active) return;
+                              if (success) {
+                                  ready = true;
+                                  handler.removeCallbacks(timeout);
+                                  status.setText("أحبابي | شاشة المدرسة");
+                              } else {
+                                  fail("لم يكتمل تحميل الصفحة. أعد المحاولة.");
+                              }
+                          }
+                      });
+                      if (runtime == null) runtime = GeckoRuntime.create(this);
+                      session.open(runtime);
+                      browser.setSession(session);
+                      loadHome();
+                  } catch (RuntimeException | LinkageError e) {
+                      fail("تعذّر تشغيل محرك العرض. تحقق من نسخة APK المتوافقة مع الجهاز.");
+                      reload.setOnClickListener(v -> recreate());
+                  }
+              }
+          
+              private int dp(int value) {
+                  return Math.round(value * getResources().getDisplayMetrics().density);
+              }
+          
+              private boolean allowed(String url) {
+                  if (url == null) return false;
+                  Uri u = Uri.parse(url);
+                  return "https".equalsIgnoreCase(u.getScheme())
+                          && HOST.equalsIgnoreCase(u.getHost())
+                          && u.getUserInfo() == null
+                          && (u.getPort() == -1 || u.getPort() == 443);
+              }
+          
+              private void startLoading() {
+                  ready = false;
+                  status.setText("أحبابي — جارٍ التحميل…");
+                  handler.removeCallbacks(timeout);
+                  handler.postDelayed(timeout, 30000);
+              }
+          
+              private void loadHome() {
+                  if (session == null) { recreate(); return; }
+                  startLoading();
+                  session.loadUri(HOME);
+              }
+          
+              private void fail(String message) {
+                  if (!active) return;
+                  ready = false;
+                  handler.removeCallbacks(timeout);
+                  showControls();
+                  status.setText(message);
+              }
+          
+              private void hideControls() {
+                  full = true;
+                  toolbar.setVisibility(View.GONE);
+                  getWindow().getDecorView().setSystemUiVisibility(
+                          View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                          | View.SYSTEM_UI_FLAG_FULLSCREEN
+                          | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                          | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+              }
+          
+              private void showControls() {
+                  full = false;
+                  toolbar.setVisibility(View.VISIBLE);
+                  getWindow().getDecorView().setSystemUiVisibility(0);
+              }
+          
+              @Override public void onBackPressed() {
+                  if (full) {
+                      showControls();
+                      return;
+                  }
+                  new AlertDialog.Builder(this)
+                          .setTitle("إغلاق أحبابي")
+                          .setMessage("هل تريد إغلاق شاشة المدرسة؟")
+                          .setPositiveButton("إغلاق", (d,w) -> finish())
+                          .setNegativeButton("متابعة", null)
+                          .show();
+              }
+          
+              @Override protected void onDestroy() {
+                  active = false;
+                  handler.removeCallbacksAndMessages(null);
+                  if (browser != null) browser.releaseSession();
+                  if (session != null && session.isOpen()) session.close();
+                  super.onDestroy();
+              }
+          }
+          AHBABI_FILE_EOF
+          mkdir -p 'app/src/main/res/drawable'
+          base64 -d > 'app/src/main/res/drawable/school_icon.png' <<'AHBABI_ICON_EOF'
+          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
+          AHBABI_ICON_EOF
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/strings.xml' <<'AHBABI_FILE_EOF'
+          <resources>
+              <string name="app_name">أحبابي | AHBABI Display</string>
+              <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+                  <item name="android:fontFamily">sans</item>
+                  <item name="android:windowLightStatusBar">false</item>
+                  <item name="android:colorAccent">#147B83</item>
+                  <item name="android:statusBarColor">#095A80</item>
+                  <item name="android:navigationBarColor">#095A80</item>
+                  <item name="android:windowBackground">#EAF4F5</item>
+              </style>
+          </resources>
+          AHBABI_FILE_EOF
+          mkdir -p '.'
+          cat > 'build.gradle' <<'AHBABI_FILE_EOF'
+          plugins {
+              id 'com.android.application' version '8.13.2' apply false
+          }
+          AHBABI_FILE_EOF
+          mkdir -p '.'
+          cat > 'gradle.properties' <<'AHBABI_FILE_EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          org.gradle.daemon=false
+          AHBABI_FILE_EOF
+          mkdir -p '.'
+          cat > 'settings.gradle' <<'AHBABI_FILE_EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven {
+                      url = uri("https://maven.mozilla.org/maven2/")
+                      content { includeGroup("org.mozilla.geckoview") }
+                  }
+              }
+          }
+          rootProject.name = "AHBABI-Display"
+          include(":app")
+          AHBABI_FILE_EOF
+      - name: Resolve current stable GeckoView for device
+        shell: bash
+        env:
+          DISPLAY_ABI: ${{ matrix.abi }}
+        run: |
+          python3 - <<'PYTHON'
+          import os, re, urllib.request, xml.etree.ElementTree as ET
+          abi = os.environ["DISPLAY_ABI"]
+          base = "https://maven.mozilla.org/maven2/org/mozilla/geckoview/"
+          url = base + "geckoview-" + abi + "/maven-metadata.xml"
+          with urllib.request.urlopen(url, timeout=60) as response:
+              root = ET.fromstring(response.read())
+          versions = [v.text for v in root.findall("./versioning/versions/version")
+                      if v.text and re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)+", v.text)]
+          release = root.findtext("./versioning/release")
+          version = release if release in versions else max(versions, key=lambda v: tuple(map(int, v.split("."))))
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write("GECKO_VERSION=" + version + "\n")
+          print("Mozilla stable GeckoView", version, "for", abi)
+          PYTHON
+      - name: Assemble signed test APK
+        shell: bash
+        env:
+          DISPLAY_ABI: ${{ matrix.abi }}
+        run: |
+          cd "$RUNNER_TEMP/ahbabi-display"
+          gradle :app:assembleDebug "-PdisplayAbi=$DISPLAY_ABI" "-PgeckoVersion=$GECKO_VERSION"
+          mkdir -p "$RUNNER_TEMP/ahbabi-output"
+          OUT="$RUNNER_TEMP/ahbabi-output/AHBABI-Display-Pilot-$DISPLAY_ABI.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$OUT"
+          printf 'GeckoView %s\nABI %s\nDebug-signed pilot; do not use for real student dismissal.\n' "$GECKO_VERSION" "$DISPLAY_ABI" > "$RUNNER_TEMP/ahbabi-output/build-info.txt"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$OUT"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$OUT" | tee "$RUNNER_TEMP/ahbabi-output/apk-info.txt"
+          python3 - "$OUT" "$DISPLAY_ABI" <<'PYTHON'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              names = set(z.namelist())
+              assert "AndroidManifest.xml" in names and "classes.dex" in names
+              libs = {p.split("/")[1] for p in names if p.startswith("lib/") and p.endswith(".so")}
+              assert libs == {sys.argv[2]}, f"Unexpected native ABIs: {libs}"
+              assert f"lib/{sys.argv[2]}/libxul.so" in names, "Missing Gecko engine"
+          PYTHON
+          (cd "$RUNNER_TEMP/ahbabi-output" && sha256sum ./*.apk > SHA256SUMS.txt)
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: AHBABI-Display-Pilot-${{ matrix.abi }}
+          path: ${{ runner.temp }}/ahbabi-output/
+          if-no-files-found: error
+          retention-days: 14
