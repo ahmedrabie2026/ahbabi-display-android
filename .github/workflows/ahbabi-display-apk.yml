@@ -19,12 +19,12 @@ jobs:
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '9.4.1'
+          gradle-version: '9.6.0'
           cache-disabled: true
       - name: Prepare Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platforms;android-37.0 build-tools;36.0.0'
+          packages: 'platforms;android-37.2 build-tools;36.0.0'
       - name: Create isolated Android project
         shell: bash
         run: |
@@ -42,7 +42,7 @@ jobs:
           android {
               namespace 'ae.alfalah.ahbabi.display'
               compileSdk {     version = release(37) {  
-                   minorApiLevel = 0     } }
+                   minorApiLevel = 2     } }
               defaultConfig {
                   applicationId 'ae.alfalah.ahbabi.display'
                   minSdk 28
@@ -305,7 +305,7 @@ jobs:
           mkdir -p '.'
           cat > 'build.gradle' <<'AHBABI_FILE_EOF'
           plugins {
-              id 'com.android.application' version '9.2.0' apply false
+              id 'com.android.application' version '9.4.0' apply false
           }
           AHBABI_FILE_EOF
           mkdir -p '.'
